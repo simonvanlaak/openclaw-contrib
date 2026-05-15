@@ -463,6 +463,13 @@ vi.mock("openclaw/plugin-sdk/channel-streaming", () => ({
   resolveChannelProgressDraftMaxLines: (entry?: {
     streaming?: { progress?: { maxLines?: number } };
   }) => entry?.streaming?.progress?.maxLines ?? 8,
+  resolveChannelProgressDraftLabel: (params: {
+    entry?: { streaming?: { progress?: { label?: string | false } } };
+    seed?: { label?: string };
+  }) => {
+    const configured = params.entry?.streaming?.progress?.label;
+    return configured === false ? undefined : (configured ?? params.seed?.label ?? "Thinking");
+  },
   mergeChannelProgressDraftLine: <TLine extends string | { id?: string; text: string }>(
     lines: TLine[],
     line: TLine,
@@ -1226,6 +1233,54 @@ describe("dispatchPreparedSlackMessage preview fallback", () => {
     expect(draftStream.update).toHaveBeenLastCalledWith(
       ["Shelling", "• tool one", "• tool two"].join("\n"),
     );
+  });
+
+  it("renders rich status-final progress drafts as a Slack plan block and finalizes once", async () => {
+    const draftStream = {
+      ...createDraftStreamStub(),
+      flush: vi.fn(noopAsync),
+      clear: vi.fn(noopAsync),
+      discardPending: vi.fn(noopAsync),
+      seal: vi.fn(noopAsync),
+    };
+    createSlackDraftStreamMock.mockReturnValueOnce(draftStream);
+    finalizeSlackPreviewEditMock.mockResolvedValueOnce(undefined);
+    mockedSlackStreamingMode = "progress";
+    mockedSlackDraftMode = "status_final";
+    mockedDispatchSequence = [{ kind: "final", payload: { text: FINAL_REPLY_TEXT } }];
+    mockedReplyOptionEvents = [
+      { kind: "item", progressText: "tool one" },
+      { kind: "partial", text: "partial answer" },
+      { kind: "item", progressText: "tool two" },
+    ];
+
+    await dispatchPreparedSlackMessage(
+      createPreparedSlackMessage({
+        accountConfig: { streaming: { progress: { label: "Shelling", render: "rich" } } },
+      }),
+    );
+
+    expect(draftStream.update).toHaveBeenLastCalledWith({
+      text: ["Shelling", "• tool one", "• tool two"].join("\n"),
+      blocks: [
+        {
+          type: "plan",
+          block_id: "openclaw-progress-plan",
+          title: "Shelling",
+          tasks: [
+            { task_id: "item_1", title: "tool one", status: "in_progress" },
+            { task_id: "item_2", title: "tool two", status: "in_progress" },
+          ],
+        },
+      ],
+    });
+    expectMockCallArgFields(finalizeSlackPreviewEditMock, 0, "preview edit params", {
+      channelId: "C123",
+      messageId: "171234.567",
+      text: FINAL_REPLY_TEXT,
+    });
+    expect(deliverRepliesMock).not.toHaveBeenCalled();
+    expect(draftStream.clear).not.toHaveBeenCalled();
   });
 
   it("can hide raw Slack command progress text by config", async () => {
