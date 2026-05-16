@@ -1432,12 +1432,20 @@ describe("dispatchPreparedSlackMessage preview fallback", () => {
       text: ["• tool one", "• tool two"].join("\n"),
       blocks: [
         {
-          type: "section",
-          text: { type: "mrkdwn", text: "• tool one" },
-        },
-        {
-          type: "section",
-          text: { type: "mrkdwn", text: "• tool two" },
+          type: "plan",
+          title: "Thinking",
+          tasks: [
+            {
+              task_id: "item_1",
+              title: "tool one",
+              status: "in_progress",
+            },
+            {
+              task_id: "item_2",
+              title: "tool two",
+              status: "in_progress",
+            },
+          ],
         },
       ],
     });

@@ -139,24 +139,23 @@ describe("buildSlackProgressDraftBlocks", () => {
     const blocksWithoutTitle = buildSlackProgressDraftBlocks({
       lines: Array.from({ length: 60 }, (_value, index) => progressLine(index)),
     });
-    expect(blocksWithoutTitle).toHaveLength(50);
-    expect(blocksWithoutTitle?.[0]).toEqual({
-      type: "section",
-      fields: [
-        { type: "mrkdwn", text: "🛠️ *Exec 10*" },
-        { type: "mrkdwn", text: "run 10" },
-      ],
+    expect(blocksWithoutTitle).toHaveLength(1);
+    const planWithoutTitle = blocksWithoutTitle?.[0] as { title?: string; tasks?: unknown[] };
+    expect(planWithoutTitle.title).toBe("Thinking");
+    expect(planWithoutTitle.tasks).toHaveLength(50);
+    expectPlanTask(planWithoutTitle.tasks?.[0], {
+      task_id: "tool_1",
+      title: "Exec 10 — run 10",
+      status: "in_progress",
     });
-    expect(blocksWithoutTitle?.at(-1)).toEqual({
-      type: "section",
-      fields: [
-        { type: "mrkdwn", text: "🛠️ *Exec 59*" },
-        { type: "mrkdwn", text: "run 59" },
-      ],
+    expectPlanTask(planWithoutTitle.tasks?.at(-1), {
+      task_id: "tool_50",
+      title: "Exec 59 — run 59",
+      status: "in_progress",
     });
   });
 
-  it("preserves hidden-title rich progress rows when no title is provided", () => {
+  it("keeps native plan progress when no title is provided", () => {
     expect(
       buildSlackProgressDraftBlocks({
         lines: [
@@ -172,16 +171,20 @@ describe("buildSlackProgressDraftBlocks", () => {
       }),
     ).toEqual([
       {
-        type: "section",
-        fields: [
-          { type: "mrkdwn", text: "🛠️ *Exec*" },
-          { type: "mrkdwn", text: "run tests" },
+        type: "plan",
+        title: "Thinking",
+        tasks: [
+          {
+            task_id: "exec_1",
+            title: "Exec — run tests",
+            status: "in_progress",
+          },
         ],
       },
     ]);
   });
 
-  it("preserves visible text for hidden-title preamble rows without structured detail", () => {
+  it("preserves visible text in native plan tasks without structured detail", () => {
     expect(
       buildSlackProgressDraftBlocks({
         lines: [
@@ -202,17 +205,19 @@ describe("buildSlackProgressDraftBlocks", () => {
       }),
     ).toEqual([
       {
-        type: "section",
-        text: {
-          type: "mrkdwn",
-          text: "• prepare the workspace",
-        },
-      },
-      {
-        type: "section",
-        fields: [
-          { type: "mrkdwn", text: "🛠️ *Exec*" },
-          { type: "mrkdwn", text: "run tests" },
+        type: "plan",
+        title: "Thinking",
+        tasks: [
+          {
+            task_id: "item_1",
+            title: "prepare the workspace",
+            status: "in_progress",
+          },
+          {
+            task_id: "exec_2",
+            title: "Exec — run tests",
+            status: "in_progress",
+          },
         ],
       },
     ]);
