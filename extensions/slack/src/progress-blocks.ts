@@ -1,9 +1,9 @@
 import type { Block, KnownBlock } from "@slack/web-api";
 import type { ChannelProgressDraftLine } from "openclaw/plugin-sdk/channel-streaming";
 import { SLACK_MAX_BLOCKS } from "./blocks-input.js";
+import { escapeSlackMrkdwn } from "./monitor/mrkdwn.js";
 import { truncateSlackText } from "./truncate.js";
-
-const SLACK_PROGRESS_PLAN_BLOCK_ID = "openclaw-progress-plan";
+const SLACK_PROGRESS_FIELD_MAX = 1800;
 const SLACK_PROGRESS_DETAIL_MAX_CHARS = 48;
 const SLACK_PROGRESS_TASK_TITLE_MAX = 120;
 
@@ -17,10 +17,24 @@ type SlackPlanTask = {
 
 type SlackPlanBlock = {
   type: "plan";
-  block_id: string;
   title: string;
   tasks: SlackPlanTask[];
 };
+
+function field(text: string) {
+  return {
+    type: "mrkdwn" as const,
+    text: truncateSlackText(text, SLACK_PROGRESS_FIELD_MAX),
+  };
+}
+
+function lineTitle(line: ChannelProgressDraftLine): string {
+  return `${line.icon ?? "•"} *${escapeSlackMrkdwn(line.label)}*`;
+}
+
+function lineFallbackText(line: ChannelProgressDraftLine): string {
+  return `${line.icon ?? "•"} ${escapeSlackMrkdwn(line.text.replace(/\s+/g, " ").trim())}`;
+}
 
 function compactDetail(value: string): string {
   const normalized = value.replace(/\s+/g, " ").trim();
@@ -44,6 +58,15 @@ function lineDetailParts(line: ChannelProgressDraftLine): string[] {
   return [line.detail, line.status && !line.detail?.includes(line.status) ? line.status : undefined]
     .map((part) => part?.trim())
     .filter((part): part is string => Boolean(part));
+}
+
+function lineDetail(line: ChannelProgressDraftLine): string {
+  const detail = lineDetailParts(line).join(" · ");
+  return detail ? escapeSlackMrkdwn(compactDetail(detail)) : " ";
+}
+
+function shouldUseFallbackTextBlock(line: ChannelProgressDraftLine): boolean {
+  return line.kind === "item" && !line.toolName && lineDetailParts(line).length === 0;
 }
 
 function lineTaskTitle(line: ChannelProgressDraftLine): string {
@@ -104,20 +127,41 @@ function buildPlanTasks(lines: readonly ChannelProgressDraftLine[]): SlackPlanTa
   }));
 }
 
+function buildHiddenTitleProgressBlocks(
+  lines: readonly ChannelProgressDraftLine[],
+): (Block | KnownBlock)[] | undefined {
+  const blocks: (Block | KnownBlock)[] = lines
+    .map((line) =>
+      shouldUseFallbackTextBlock(line)
+        ? {
+            type: "section" as const,
+            text: field(lineFallbackText(line)),
+          }
+        : {
+            type: "section" as const,
+            fields: [field(lineTitle(line)), field(lineDetail(line))],
+          },
+    )
+    .slice(-SLACK_MAX_BLOCKS);
+  return blocks.length ? blocks : undefined;
+}
+
 export function buildSlackProgressDraftBlocks(params: {
-  label?: string;
+  title?: string;
   lines: readonly ChannelProgressDraftLine[];
 }): (Block | KnownBlock)[] | undefined {
-  const label = params.label?.trim();
+  const title = params.title?.trim();
   const tasks = buildPlanTasks(params.lines);
   if (tasks.length === 0) {
     return undefined;
   }
+  if (!title) {
+    return buildHiddenTitleProgressBlocks(params.lines);
+  }
   const blocks = [
     {
       type: "plan",
-      block_id: SLACK_PROGRESS_PLAN_BLOCK_ID,
-      title: label || "OpenClaw is working",
+      title,
       tasks,
     } satisfies SlackPlanBlock,
   ];

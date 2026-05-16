@@ -1275,7 +1275,6 @@ describe("dispatchPreparedSlackMessage preview fallback", () => {
       blocks: [
         {
           type: "plan",
-          block_id: "openclaw-progress-plan",
           title: "Shelling",
           tasks: [
             { task_id: "item_1", title: "tool one", status: "in_progress" },
@@ -1325,7 +1324,6 @@ describe("dispatchPreparedSlackMessage preview fallback", () => {
       blocks: [
         {
           type: "plan",
-          block_id: "openclaw-progress-plan",
           title: "Shelling",
           tasks: [
             { task_id: "item_1", title: "tool one", status: "in_progress" },
@@ -1403,6 +1401,48 @@ describe("dispatchPreparedSlackMessage preview fallback", () => {
 
     expect(capturedReplyOptions?.suppressDefaultToolProgressMessages).toBe(true);
     expect(draftStream.update).not.toHaveBeenCalled();
+  });
+
+  it("preserves hidden-title rich Slack progress drafts when the label is hidden", async () => {
+    const draftStream = {
+      ...createDraftStreamStub(),
+      flush: vi.fn(noopAsync),
+      clear: vi.fn(noopAsync),
+      discardPending: vi.fn(noopAsync),
+      seal: vi.fn(noopAsync),
+    };
+    createSlackDraftStreamMock.mockReturnValueOnce(draftStream);
+    finalizeSlackPreviewEditMock.mockResolvedValueOnce(undefined);
+    mockedSlackStreamingMode = "progress";
+    mockedSlackDraftMode = "status_final";
+    mockedDispatchSequence = [{ kind: "final", payload: { text: FINAL_REPLY_TEXT } }];
+    mockedReplyOptionEvents = [
+      { kind: "item", progressText: "tool one" },
+      { kind: "partial", text: "partial answer" },
+      { kind: "item", progressText: "tool two" },
+    ];
+
+    await dispatchPreparedSlackMessage(
+      createPreparedSlackMessage({
+        accountConfig: { streaming: { progress: { label: false, render: "rich" } } },
+      }),
+    );
+
+    expect(draftStream.update).toHaveBeenLastCalledWith({
+      text: ["• tool one", "• tool two"].join("\n"),
+      blocks: [
+        {
+          type: "section",
+          text: { type: "mrkdwn", text: "• tool one" },
+        },
+        {
+          type: "section",
+          text: { type: "mrkdwn", text: "• tool two" },
+        },
+      ],
+    });
+    expect(finalizeSlackPreviewEditMock).toHaveBeenCalledTimes(1);
+    expect(deliverRepliesMock).not.toHaveBeenCalled();
   });
 
   it("suppresses standalone Slack tool progress when partial preview lines are disabled", async () => {

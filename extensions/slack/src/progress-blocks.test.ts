@@ -23,7 +23,7 @@ describe("buildSlackProgressDraftBlocks", () => {
   it("renders structured progress lines as a Slack plan task-card", () => {
     expect(
       buildSlackProgressDraftBlocks({
-        label: "Shelling...",
+        title: "Shelling...",
         lines: [
           {
             kind: "tool",
@@ -38,7 +38,6 @@ describe("buildSlackProgressDraftBlocks", () => {
     ).toEqual([
       {
         type: "plan",
-        block_id: "openclaw-progress-plan",
         title: "Shelling...",
         tasks: [
           {
@@ -53,6 +52,7 @@ describe("buildSlackProgressDraftBlocks", () => {
 
   it("compacts long rich task titles independently from the text fallback", () => {
     const blocks = buildSlackProgressDraftBlocks({
+      title: "Shelling...",
       lines: [
         {
           kind: "tool",
@@ -66,8 +66,7 @@ describe("buildSlackProgressDraftBlocks", () => {
 
     expect(blocks?.[0]).toEqual({
       type: "plan",
-      block_id: "openclaw-progress-plan",
-      title: "OpenClaw is working",
+      title: "Shelling...",
       tasks: [
         {
           task_id: "tool_1",
@@ -80,7 +79,7 @@ describe("buildSlackProgressDraftBlocks", () => {
 
   it("maps completed and failed progress statuses onto Slack plan task states", () => {
     const blocks = buildSlackProgressDraftBlocks({
-      label: "Shelling...",
+      title: "Shelling...",
       lines: [
         {
           kind: "command-output",
@@ -120,7 +119,7 @@ describe("buildSlackProgressDraftBlocks", () => {
 
   it("keeps newest rich progress lines when capping Slack plan tasks", () => {
     const blocksWithLabel = buildSlackProgressDraftBlocks({
-      label: "Shelling...",
+      title: "Shelling...",
       lines: Array.from({ length: 60 }, (_value, index) => progressLine(index)),
     });
     expect(blocksWithLabel).toHaveLength(1);
@@ -137,28 +136,92 @@ describe("buildSlackProgressDraftBlocks", () => {
       status: "in_progress",
     });
 
-    const blocksWithoutLabel = buildSlackProgressDraftBlocks({
+    const blocksWithoutTitle = buildSlackProgressDraftBlocks({
       lines: Array.from({ length: 60 }, (_value, index) => progressLine(index)),
     });
-    expect(blocksWithoutLabel).toHaveLength(1);
-    const planWithoutLabel = blocksWithoutLabel?.[0] as { tasks?: unknown[] };
-    expect(planWithoutLabel.tasks).toHaveLength(50);
-    expectPlanTask(planWithoutLabel.tasks?.[0], {
-      task_id: "tool_1",
-      title: "Exec 10 — run 10",
-      status: "in_progress",
+    expect(blocksWithoutTitle).toHaveLength(50);
+    expect(blocksWithoutTitle?.[0]).toEqual({
+      type: "section",
+      fields: [
+        { type: "mrkdwn", text: "🛠️ *Exec 10*" },
+        { type: "mrkdwn", text: "run 10" },
+      ],
     });
-    expectPlanTask(planWithoutLabel.tasks?.at(-1), {
-      task_id: "tool_50",
-      title: "Exec 59 — run 59",
-      status: "in_progress",
+    expect(blocksWithoutTitle?.at(-1)).toEqual({
+      type: "section",
+      fields: [
+        { type: "mrkdwn", text: "🛠️ *Exec 59*" },
+        { type: "mrkdwn", text: "run 59" },
+      ],
     });
+  });
+
+  it("preserves hidden-title rich progress rows when no title is provided", () => {
+    expect(
+      buildSlackProgressDraftBlocks({
+        lines: [
+          {
+            kind: "tool",
+            icon: "🛠️",
+            label: "Exec",
+            detail: "run tests",
+            text: "🛠️ Exec: run tests",
+            toolName: "exec",
+          },
+        ],
+      }),
+    ).toEqual([
+      {
+        type: "section",
+        fields: [
+          { type: "mrkdwn", text: "🛠️ *Exec*" },
+          { type: "mrkdwn", text: "run tests" },
+        ],
+      },
+    ]);
+  });
+
+  it("preserves visible text for hidden-title preamble rows without structured detail", () => {
+    expect(
+      buildSlackProgressDraftBlocks({
+        lines: [
+          {
+            kind: "item",
+            label: "Preamble",
+            text: "prepare the workspace",
+          },
+          {
+            kind: "tool",
+            icon: "🛠️",
+            label: "Exec",
+            detail: "run tests",
+            text: "🛠️ Exec: run tests",
+            toolName: "exec",
+          },
+        ],
+      }),
+    ).toEqual([
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: "• prepare the workspace",
+        },
+      },
+      {
+        type: "section",
+        fields: [
+          { type: "mrkdwn", text: "🛠️ *Exec*" },
+          { type: "mrkdwn", text: "run tests" },
+        ],
+      },
+    ]);
   });
 
   it("does not emit an empty Slack plan task-card when there are no tasks", () => {
     expect(
       buildSlackProgressDraftBlocks({
-        label: "Shelling...",
+        title: "Shelling...",
         lines: [],
       }),
     ).toBeUndefined();

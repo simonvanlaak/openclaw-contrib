@@ -1025,17 +1025,20 @@ export async function dispatchPreparedSlackMessage(prepared: PreparedSlackMessag
     if (!previewText) {
       return;
     }
+    const richProgressBlocks = useRichProgressDraft
+      ? buildSlackProgressDraftBlocks({
+          title: resolveChannelProgressDraftLabel({
+            entry: account.config,
+            seed: progressSeed,
+          }),
+          lines: progressLines,
+        })
+      : undefined;
     draftStream.update(
-      useRichProgressDraft
+      useRichProgressDraft && richProgressBlocks
         ? {
             text: previewText,
-            blocks: buildSlackProgressDraftBlocks({
-              label: resolveChannelProgressDraftLabel({
-                entry: account.config,
-                seed: progressSeed,
-              }),
-              lines: progressLines,
-            }),
+            blocks: richProgressBlocks,
           }
         : previewText,
     );
