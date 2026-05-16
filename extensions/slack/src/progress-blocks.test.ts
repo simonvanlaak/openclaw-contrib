@@ -154,4 +154,13 @@ describe("buildSlackProgressDraftBlocks", () => {
       status: "in_progress",
     });
   });
+
+  it("does not emit an empty Slack plan task-card when there are no tasks", () => {
+    expect(
+      buildSlackProgressDraftBlocks({
+        label: "Shelling...",
+        lines: [],
+      }),
+    ).toBeUndefined();
+  });
 });

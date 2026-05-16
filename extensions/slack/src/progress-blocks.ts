@@ -110,7 +110,7 @@ export function buildSlackProgressDraftBlocks(params: {
 }): (Block | KnownBlock)[] | undefined {
   const label = params.label?.trim();
   const tasks = buildPlanTasks(params.lines);
-  if (!label && tasks.length === 0) {
+  if (tasks.length === 0) {
     return undefined;
   }
   const blocks = [
