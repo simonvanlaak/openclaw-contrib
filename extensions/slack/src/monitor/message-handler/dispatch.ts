@@ -52,12 +52,19 @@ import { SLACK_TEXT_LIMIT } from "../../limits.js";
 import { buildSlackProgressDraftBlocks } from "../../progress-blocks.js";
 import { recordSlackThreadParticipation } from "../../sent-thread-cache.js";
 import { applyAppendOnlyStreamUpdate, resolveSlackStreamingConfig } from "../../stream-mode.js";
-import type { SlackStreamSession } from "../../streaming.js";
+import type {
+  SlackChunkStreamSession,
+  SlackStreamChunk,
+  SlackStreamSession,
+} from "../../streaming.js";
 import {
+  appendSlackChunkStream,
   appendSlackStream,
   markSlackStreamFallbackDelivered,
   SlackStreamNotDeliveredError,
+  startSlackChunkStream,
   startSlackStream,
+  stopSlackChunkStream,
   stopSlackStream,
 } from "../../streaming.js";
 import { resolveSlackThreadTargets } from "../../threading.js";
@@ -127,15 +134,26 @@ export function isSlackStreamingEnabled(params: {
 
 export function shouldEnableSlackPreviewStreaming(params: {
   mode: "off" | "partial" | "block" | "progress";
+  isDirectMessage: boolean;
+  threadTs?: string;
 }): boolean {
-  return params.mode !== "off";
+  if (params.mode === "off") {
+    return false;
+  }
+  if (!params.isDirectMessage) {
+    return true;
+  }
+  return Boolean(params.threadTs);
 }
 
 export function shouldInitializeSlackDraftStream(params: {
   previewStreamingEnabled: boolean;
   useStreaming: boolean;
+  progressPlanStreamingEnabled?: boolean;
 }): boolean {
-  return params.previewStreamingEnabled && !params.useStreaming;
+  return (
+    params.previewStreamingEnabled && !params.useStreaming && !params.progressPlanStreamingEnabled
+  );
 }
 
 export function resolveSlackDisableBlockStreaming(params: {
@@ -294,10 +312,264 @@ export async function resolveSlackStreamRecipientTeamId(params: {
   return params.fallbackTeamId;
 }
 
+const TOOL_STATUS_LABELS: Record<string, string> = {
+  exec: "Running command...",
+  Read: "Reading files...",
+  Edit: "Editing files...",
+  Write: "Writing files...",
+  web_search: "Searching the web...",
+  web_fetch: "Fetching page...",
+  memory_search: "Checking memory...",
+  memory_get: "Reading memory...",
+  browser: "Using browser...",
+  message: "Sending message...",
+  tts: "Converting to speech...",
+  image: "Analyzing image...",
+  sessions_spawn: "Spawning sub-agent...",
+  sessions_send: "Messaging sub-agent...",
+  sessions_list: "Checking sessions...",
+  sessions_history: "Reading session history...",
+  session_status: "Checking status...",
+  cron: "Managing schedule...",
+  canvas: "Updating canvas...",
+  nodes: "Checking nodes...",
+  gateway: "Managing gateway...",
+  whatsapp_login: "WhatsApp login...",
+  agents_list: "Listing agents...",
+  process: "Managing process...",
+};
+
+export function toolStatusLabel(toolName: string): string {
+  return TOOL_STATUS_LABELS[toolName] ?? `Using ${toolName}...`;
+}
+
+function humanizeToolStatusTitle(toolName: string): string {
+  return toolStatusLabel(toolName).replace(/\.\.\.$/, "");
+}
+
+function resolveSlackProgressToolTaskTitle(params: {
+  title?: string;
+  itemId?: string;
+  name?: string;
+}): string {
+  const normalizedName = params.name?.trim();
+  if (normalizedName && TOOL_STATUS_LABELS[normalizedName]) {
+    return humanizeToolStatusTitle(normalizedName);
+  }
+  const normalizedTitle = params.title?.trim();
+  if (normalizedTitle && TOOL_STATUS_LABELS[normalizedTitle]) {
+    return humanizeToolStatusTitle(normalizedTitle);
+  }
+  return normalizeSlackProgressToolTitle({
+    title: params.title ?? params.name,
+    itemId: params.itemId,
+  });
+}
+
+export function normalizeSlackProgressToolTitle(params: {
+  title?: string;
+  itemId?: string;
+}): string {
+  const haystack = `${params.title ?? ""} ${params.itemId ?? ""}`.toLowerCase();
+  const looksLikeLinear =
+    /\blinear\b/.test(haystack) || /(?:^|[_:\-\s])linear(?:[_:\-\s]|$)/.test(haystack);
+  const isMemoryRelated =
+    haystack.includes("openviking") ||
+    haystack.includes(" viking") ||
+    haystack.includes(" ov ") ||
+    haystack.startsWith("ov ") ||
+    haystack.includes("memory");
+  if (
+    isMemoryRelated &&
+    (haystack.includes("openviking_store") ||
+      haystack.includes("memory_store") ||
+      haystack.includes("add-resource") ||
+      haystack.includes("add-memory") ||
+      /\b(?:openviking|ov)\s+write\b/.test(haystack) ||
+      /\b(?:openviking|ov)\s+add-resource\b/.test(haystack) ||
+      /\b(?:openviking|ov)\s+add-memory\b/.test(haystack) ||
+      haystack.includes("ov_import"))
+  ) {
+    return "Updating memory";
+  }
+  if (
+    isMemoryRelated &&
+    (haystack.includes("openviking_forget") || haystack.includes("memory_forget"))
+  ) {
+    return "Updating memory";
+  }
+  if (
+    isMemoryRelated &&
+    (/\b(?:openviking|ov)\s+(?:browse|ls|tree|read|abstract|overview|grep|glob)\b/.test(haystack) ||
+      haystack.includes("membrowse") ||
+      haystack.includes("memread"))
+  ) {
+    return "Exploring memory";
+  }
+  if (looksLikeLinear) {
+    return "Using Linear";
+  }
+  if (haystack.includes("gog") || haystack.includes("google")) {
+    return "Using Google Workspace";
+  }
+  if (isMemoryRelated) {
+    return "Recalling memory";
+  }
+  if (haystack.includes("slack")) {
+    return "Using Slack";
+  }
+  if (haystack.includes("browser")) {
+    return "Using browser";
+  }
+  if (haystack.includes("read") && haystack.includes("file")) {
+    return "Reading files";
+  }
+  if (haystack.includes("exec") || haystack.includes("command") || haystack.includes("shell")) {
+    return "Running command";
+  }
+  const raw = params.title?.trim();
+  if (!raw) {
+    return "Using tool";
+  }
+  if (raw.length > 48 || raw.includes("`") || raw.includes("(") || raw.includes("/")) {
+    return "Using tool";
+  }
+  return raw;
+}
+
+function shouldUseSlackProgressPlanStream(params: {
+  mode: "off" | "partial" | "block" | "progress";
+  nativeStreaming: boolean;
+  isDirectMessage: boolean;
+  allowDirectMessagePlanStream: boolean;
+  replyToMode: "off" | "first" | "all" | "batched";
+  threadTs?: string;
+}): boolean {
+  if (params.mode !== "progress" || !params.nativeStreaming) {
+    return false;
+  }
+  if (typeof params.threadTs !== "string" || params.threadTs.length === 0) {
+    return false;
+  }
+  if (params.isDirectMessage) {
+    return params.allowDirectMessagePlanStream || params.replyToMode === "all";
+  }
+  return true;
+}
+
+function shouldUseSlackAssistantThreadStatus(params: { threadTs?: string }): boolean {
+  return Boolean(params.threadTs);
+}
+
+function createSlackTaskUpdateChunk(params: {
+  taskId: string;
+  title: string;
+  status: "pending" | "in_progress" | "complete" | "error";
+}): SlackStreamChunk {
+  return {
+    type: "task_update",
+    id: params.taskId,
+    title: params.title,
+    status: params.status,
+  };
+}
+
+type SlackProgressCompletedToolTask = {
+  taskId: string;
+  title: string;
+  status: "complete" | "error";
+};
+
+export function createSlackProgressHandoffChunks(params: {
+  nextTaskId: string;
+  nextTitle: string;
+  nextStatus?: "in_progress" | "error";
+  completedToolTasks?: SlackProgressCompletedToolTask[];
+}): SlackStreamChunk[] {
+  const nextTaskChunk = createSlackTaskUpdateChunk({
+    taskId: params.nextTaskId,
+    title: params.nextTitle,
+    status: params.nextStatus ?? "in_progress",
+  });
+  const completedToolChunks = (params.completedToolTasks ?? []).map((task) =>
+    createSlackTaskUpdateChunk({
+      taskId: task.taskId,
+      title: task.title,
+      status: task.status,
+    }),
+  );
+  if (params.nextTaskId === "sending_reply") {
+    return [...completedToolChunks, nextTaskChunk];
+  }
+  return [nextTaskChunk, ...completedToolChunks];
+}
+
+function resolveSlackAssistantThreadTitleUpdate(params: {
+  isDirectMessage: boolean;
+  isThreadReply: boolean;
+  message: PreparedSlackMessage["message"];
+  messageThreadId?: string;
+}): { threadTs: string; title: string } | undefined {
+  if (!params.isDirectMessage) {
+    return undefined;
+  }
+  const messageText = typeof params.message.text === "string" ? params.message.text.trim() : "";
+  if (!messageText) {
+    return undefined;
+  }
+  const messageTs = params.message.ts;
+  const incomingThreadTs = params.message.thread_ts;
+  if (typeof messageTs !== "string" || messageTs.length === 0 || params.isThreadReply) {
+    return undefined;
+  }
+  const threadTs = params.messageThreadId ?? incomingThreadTs ?? messageTs;
+  if (threadTs !== messageTs) {
+    return undefined;
+  }
+  return {
+    threadTs,
+    title: messageText,
+  };
+}
+
 export async function dispatchPreparedSlackMessage(prepared: PreparedSlackMessage) {
   const { ctx, account, message, route } = prepared;
   const cfg = ctx.cfg;
   const runtime = ctx.runtime;
+  const slackStreaming = resolveSlackStreamingConfig({
+    streaming: account.config.streaming,
+    nativeStreaming: resolveChannelStreamingNativeTransport(account.config),
+  });
+  const allowDirectMessagePlanStream = Boolean(
+    (
+      prepared.ctxPayload as typeof prepared.ctxPayload & {
+        AllowDirectMessagePlanStream?: boolean;
+      }
+    ).AllowDirectMessagePlanStream,
+  );
+
+  const { statusThreadTs, isThreadReply } = resolveSlackThreadTargets({
+    message,
+    replyToMode: prepared.replyToMode,
+  });
+  const assistantThreadTitleUpdate = resolveSlackAssistantThreadTitleUpdate({
+    isDirectMessage: prepared.isDirectMessage,
+    isThreadReply,
+    message,
+    messageThreadId:
+      (
+        prepared as PreparedSlackMessage & {
+          messageThreadId?: string;
+        }
+      ).messageThreadId ?? prepared.ctxPayload.MessageThreadId,
+  });
+  if (assistantThreadTitleUpdate) {
+    await ctx.setSlackThreadTitle({
+      channelId: message.channel,
+      threadTs: assistantThreadTitleUpdate.threadTs,
+      title: assistantThreadTitleUpdate.title,
+    });
+  }
 
   // Resolve agent identity for Slack chat:write.customize overrides.
   const outboundIdentity = resolveAgentOutboundIdentity(cfg, route.agentId);
@@ -343,10 +615,6 @@ export async function dispatchPreparedSlackMessage(prepared: PreparedSlackMessag
     }
   }
 
-  const { statusThreadTs, isThreadReply } = resolveSlackThreadTargets({
-    message,
-    replyToMode: prepared.replyToMode,
-  });
   const sourceReplyDeliveryMode = resolveChannelMessageSourceReplyDeliveryMode({
     cfg,
     ctx: prepared.ctxPayload,
@@ -419,6 +687,52 @@ export async function dispatchPreparedSlackMessage(prepared: PreparedSlackMessag
     hasRepliedRef,
     isThreadReply,
   });
+  const streamThreadHint = resolveSlackStreamingThreadHint({
+    replyToMode: prepared.replyToMode,
+    incomingThreadTs,
+    messageTs,
+    isThreadReply,
+  });
+  const previewStreamingEnabled =
+    !sourceRepliesAreToolOnly &&
+    shouldEnableSlackPreviewStreaming({
+      mode: slackStreaming.mode,
+      isDirectMessage: prepared.isDirectMessage,
+      threadTs: streamThreadHint,
+    });
+  const streamingEnabled =
+    !sourceRepliesAreToolOnly &&
+    isSlackStreamingEnabled({
+      mode: slackStreaming.mode,
+      nativeStreaming: slackStreaming.nativeStreaming,
+    });
+  const progressPlanStreamingEnabled =
+    !sourceRepliesAreToolOnly &&
+    shouldUseSlackProgressPlanStream({
+      mode: slackStreaming.mode,
+      nativeStreaming: slackStreaming.nativeStreaming,
+      isDirectMessage: prepared.isDirectMessage,
+      allowDirectMessagePlanStream,
+      replyToMode: prepared.replyToMode,
+      threadTs: streamThreadHint,
+    });
+  const useStreaming = shouldUseStreaming({
+    streamingEnabled,
+    threadTs: streamThreadHint,
+  });
+  const shouldUseDraftStream = shouldInitializeSlackDraftStream({
+    previewStreamingEnabled,
+    useStreaming,
+    progressPlanStreamingEnabled,
+  });
+  const blockStreamingEnabled = resolveChannelStreamingBlockEnabled(account.config);
+  const disableBlockStreaming = sourceRepliesAreToolOnly
+    ? true
+    : resolveSlackDisableBlockStreaming({
+        useStreaming,
+        shouldUseDraftStream,
+        blockStreamingEnabled,
+      });
 
   const typingTarget = statusThreadTs ? `${message.channel}/${statusThreadTs}` : message.channel;
   const typingReaction = ctx.typingReaction;
@@ -433,12 +747,17 @@ export async function dispatchPreparedSlackMessage(prepared: PreparedSlackMessag
         : payload,
     typing: {
       start: async () => {
-        didSetStatus = true;
-        await ctx.setSlackThreadStatus({
-          channelId: message.channel,
-          threadTs: statusThreadTs,
-          status: "is typing...",
-        });
+        if (
+          !progressPlanStreamingEnabled &&
+          shouldUseSlackAssistantThreadStatus({ threadTs: statusThreadTs })
+        ) {
+          didSetStatus = true;
+          await ctx.setSlackThreadStatus({
+            channelId: message.channel,
+            threadTs: statusThreadTs,
+            status: "is typing...",
+          });
+        }
         if (typingReaction && message.ts) {
           await reactSlackMessage(message.channel, message.ts, typingReaction, {
             token: ctx.botToken,
@@ -483,50 +802,29 @@ export async function dispatchPreparedSlackMessage(prepared: PreparedSlackMessag
       },
     },
   });
-
-  const slackStreaming = resolveSlackStreamingConfig({
-    streaming: account.config.streaming,
-    nativeStreaming: resolveChannelStreamingNativeTransport(account.config),
-  });
-  const streamThreadHint = resolveSlackStreamingThreadHint({
-    replyToMode: prepared.replyToMode,
-    incomingThreadTs,
-    messageTs,
-    isThreadReply,
-  });
-  const previewStreamingEnabled =
-    !sourceRepliesAreToolOnly &&
-    shouldEnableSlackPreviewStreaming({
-      mode: slackStreaming.mode,
-    });
-  const streamingEnabled =
-    !sourceRepliesAreToolOnly &&
-    isSlackStreamingEnabled({
-      mode: slackStreaming.mode,
-      nativeStreaming: slackStreaming.nativeStreaming,
-    });
-  const useStreaming = shouldUseStreaming({
-    streamingEnabled,
-    threadTs: streamThreadHint,
-  });
-  const shouldUseDraftStream = shouldInitializeSlackDraftStream({
-    previewStreamingEnabled,
-    useStreaming,
-  });
-  const blockStreamingEnabled = resolveChannelStreamingBlockEnabled(account.config);
-  const disableBlockStreaming = sourceRepliesAreToolOnly
-    ? true
-    : resolveSlackDisableBlockStreaming({
-        useStreaming,
-        shouldUseDraftStream,
-        blockStreamingEnabled,
-      });
   let streamSession: SlackStreamSession | null = null;
+  let progressStreamSession: SlackChunkStreamSession | null = null;
   let streamFailed = false;
   let usedReplyThreadTs: string | undefined;
   let usedBlockReplyThreadTs: string | undefined;
   let observedReplyDelivery = false;
   const deliveryTracker = createSlackTurnDeliveryTracker();
+  let progressUpdateChain: Promise<void> = Promise.resolve();
+  let progressPlanStarted = false;
+  let progressReadingCompleted = false;
+  let progressListeningStarted = false;
+  let progressListeningCompleted = false;
+  let progressToolsActivated = false;
+  let progressContextStarted = false;
+  let progressContextCompleted = false;
+  let progressDecisionStarted = false;
+  let progressDecisionCompleted = false;
+  let progressSendingStarted = false;
+  let progressSendingCompleted = false;
+  const activeProgressToolTasks: string[] = [];
+  const progressToolTaskIdsByItemId = new Map<string, string>();
+  const progressToolTaskTitles = new Map<string, string>();
+  const completedProgressToolTaskStatuses = new Map<string, "complete" | "error">();
   const resolveDeliveryThreadTs = (params: {
     kind: ReplyDispatchKind;
     forcedThreadTs?: string;
@@ -592,6 +890,247 @@ export async function dispatchPreparedSlackMessage(prepared: PreparedSlackMessag
       );
       return false;
     }
+  };
+
+  const queueProgressUpdate = (callback: () => Promise<void>) => {
+    progressUpdateChain = progressUpdateChain.then(callback).catch((err) => {
+      runtime.error?.(danger(`slack progress stream failed: ${String(err)}`));
+    });
+    return progressUpdateChain;
+  };
+
+  const ensureProgressPlanStream = async () => {
+    if (!progressPlanStreamingEnabled || progressPlanStarted) {
+      return;
+    }
+    const initialChunks = [
+      createSlackTaskUpdateChunk({
+        taskId: "reading_message",
+        title: "Reading message",
+        status: "in_progress",
+      }),
+    ];
+    progressStreamSession = await startSlackChunkStream({
+      client: ctx.app.client,
+      channel: message.channel,
+      ...(streamThreadHint ? { threadTs: streamThreadHint } : {}),
+      teamId: await resolveSlackStreamRecipientTeamId({
+        client: ctx.app.client,
+        token: ctx.botToken,
+        userId: message.user,
+        fallbackTeamId: ctx.teamId,
+      }),
+      userId: message.user,
+      taskDisplayMode: "plan",
+      chunks: initialChunks,
+    });
+    progressPlanStarted = true;
+    didSetStatus = false;
+    if (shouldUseSlackAssistantThreadStatus({ threadTs: streamThreadHint })) {
+      await ctx.setSlackThreadStatus({
+        channelId: message.channel,
+        threadTs: streamThreadHint,
+        status: "",
+      });
+    }
+  };
+
+  const appendProgressTaskUpdates = async (chunks: SlackStreamChunk[]) => {
+    if (!progressPlanStreamingEnabled) {
+      return;
+    }
+    await ensureProgressPlanStream();
+    if (chunks.length === 0) {
+      return;
+    }
+    if (!progressStreamSession) {
+      return;
+    }
+    await appendSlackChunkStream({
+      session: progressStreamSession,
+      chunks,
+    });
+  };
+
+  const transitionProgressTask = async (params: {
+    start?: { taskId: string; title: string; status: "in_progress" | "error" };
+    complete?: { taskId: string; title: string; status: "complete" | "error" };
+  }) => {
+    const chunks: SlackStreamChunk[] = [];
+    if (params.start) {
+      chunks.push(
+        createSlackTaskUpdateChunk({
+          taskId: params.start.taskId,
+          title: params.start.title,
+          status: params.start.status,
+        }),
+      );
+    }
+    if (params.complete) {
+      chunks.push(
+        createSlackTaskUpdateChunk({
+          taskId: params.complete.taskId,
+          title: params.complete.title,
+          status: params.complete.status,
+        }),
+      );
+    }
+    await appendProgressTaskUpdates(chunks);
+  };
+
+  const setProgressToolsStatus = async (
+    _status: "pending" | "in_progress" | "complete" | "error",
+  ) => {};
+
+  const setProgressContextStatus = async (
+    status: "pending" | "in_progress" | "complete" | "error",
+  ) => {
+    if (status === "in_progress") {
+      progressContextStarted = true;
+    }
+    if (status === "complete" || status === "error") {
+      progressContextCompleted = true;
+    }
+    await appendProgressTaskUpdates([
+      createSlackTaskUpdateChunk({
+        taskId: "gathering_memory",
+        title: "Gathering memory",
+        status,
+      }),
+    ]);
+  };
+
+  const setProgressDecisionStatus = async (
+    status: "pending" | "in_progress" | "complete" | "error",
+  ) => {
+    if (status === "in_progress") {
+      progressDecisionStarted = true;
+    }
+    if (status === "complete" || status === "error") {
+      progressDecisionCompleted = true;
+    }
+    await appendProgressTaskUpdates([
+      createSlackTaskUpdateChunk({
+        taskId: "deciding_next_steps",
+        title: "Deciding on next steps",
+        status,
+      }),
+    ]);
+  };
+
+  const setProgressSendingStatus = async (
+    status: "pending" | "in_progress" | "complete" | "error",
+  ) => {
+    if (status === "in_progress") {
+      progressSendingStarted = true;
+    }
+    if (status === "complete") {
+      progressSendingCompleted = true;
+    }
+    await appendProgressTaskUpdates([
+      createSlackTaskUpdateChunk({
+        taskId: "sending_reply",
+        title: "Sending reply",
+        status,
+      }),
+    ]);
+  };
+
+  const completePreviousPhaseAfterNewStart = async (params: {
+    nextTaskId: string;
+    nextTitle: string;
+    nextStatus?: "in_progress" | "error";
+  }) => {
+    const nextStatus = params.nextStatus ?? "in_progress";
+    const completedToolTaskIds = activeProgressToolTasks.filter(
+      (taskId) => taskId !== params.nextTaskId && completedProgressToolTaskStatuses.has(taskId),
+    );
+    if (completedToolTaskIds.length > 0) {
+      activeProgressToolTasks.splice(
+        0,
+        activeProgressToolTasks.length,
+        ...activeProgressToolTasks.filter((taskId) => !completedToolTaskIds.includes(taskId)),
+      );
+      await appendProgressTaskUpdates(
+        createSlackProgressHandoffChunks({
+          nextTaskId: params.nextTaskId,
+          nextTitle: params.nextTitle,
+          nextStatus,
+          completedToolTasks: completedToolTaskIds.map((taskId) => ({
+            taskId,
+            title: progressToolTaskTitles.get(taskId) ?? "Use tool",
+            status: completedProgressToolTaskStatuses.get(taskId) ?? "complete",
+          })),
+        }),
+      );
+      for (const taskId of completedToolTaskIds) {
+        completedProgressToolTaskStatuses.delete(taskId);
+        progressToolTaskTitles.delete(taskId);
+      }
+      return;
+    }
+    if (progressDecisionStarted && !progressDecisionCompleted) {
+      progressDecisionCompleted = true;
+      await transitionProgressTask({
+        start: { taskId: params.nextTaskId, title: params.nextTitle, status: nextStatus },
+        complete: {
+          taskId: "deciding_next_steps",
+          title: "Deciding on next steps",
+          status: "complete",
+        },
+      });
+      return;
+    }
+    if (progressContextStarted && !progressContextCompleted) {
+      progressContextCompleted = true;
+      await transitionProgressTask({
+        start: { taskId: params.nextTaskId, title: params.nextTitle, status: nextStatus },
+        complete: {
+          taskId: "gathering_memory",
+          title: "Gathering memory",
+          status: "complete",
+        },
+      });
+      return;
+    }
+    if (progressListeningStarted && !progressListeningCompleted) {
+      progressListeningCompleted = true;
+      await transitionProgressTask({
+        start: { taskId: params.nextTaskId, title: params.nextTitle, status: nextStatus },
+        complete: {
+          taskId: "listening_to_audio",
+          title: "Listening to audio",
+          status: "complete",
+        },
+      });
+      return;
+    }
+    if (!progressReadingCompleted) {
+      progressReadingCompleted = true;
+      await transitionProgressTask({
+        start: { taskId: params.nextTaskId, title: params.nextTitle, status: nextStatus },
+        complete: {
+          taskId: "reading_message",
+          title: "Reading message",
+          status: "complete",
+        },
+      });
+      return;
+    }
+    await transitionProgressTask({
+      start: { taskId: params.nextTaskId, title: params.nextTitle, status: nextStatus },
+    });
+  };
+
+  const startProgressDecision = async () => {
+    if (progressDecisionStarted) {
+      return;
+    }
+    await completePreviousPhaseAfterNewStart({
+      nextTaskId: "deciding_next_steps",
+      nextTitle: "Deciding on next steps",
+    });
+    progressDecisionStarted = true;
   };
 
   const deliverNormally = async (params: {
@@ -1143,27 +1682,68 @@ export async function dispatchPreparedSlackMessage(prepared: PreparedSlackMessag
                 sourceReplyDeliveryMode,
                 hasRepliedRef,
                 disableBlockStreaming,
-                onModelSelected,
-                suppressDefaultToolProgressMessages: suppressDefaultToolProgressMessages
-                  ? true
-                  : undefined,
+                onModelSelected: (modelCtx) => {
+                  onModelSelected(modelCtx);
+                  if (!progressPlanStreamingEnabled) {
+                    return;
+                  }
+                  void queueProgressUpdate(async () => {
+                    await startProgressDecision();
+                  });
+                },
+                suppressDefaultToolProgressMessages:
+                  suppressDefaultToolProgressMessages && !progressPlanStreamingEnabled
+                    ? true
+                    : undefined,
                 onPartialReply: useStreaming
                   ? undefined
-                  : !previewStreamingEnabled
+                  : !previewStreamingEnabled || progressPlanStreamingEnabled
                     ? undefined
                     : async (payload) => {
                         updateDraftFromPartial(payload.text);
                       },
-                onAssistantMessageStart: onDraftBoundary,
-                onReasoningEnd: onDraftBoundary,
+                onAssistantMessageStart: async () => {
+                  await onDraftBoundary?.();
+                  if (progressPlanStreamingEnabled) {
+                    await queueProgressUpdate(async () => {
+                      await startProgressDecision();
+                    });
+                  }
+                },
+                onReasoningEnd: async () => {
+                  await onDraftBoundary?.();
+                  if (
+                    progressPlanStreamingEnabled &&
+                    progressDecisionStarted &&
+                    !progressDecisionCompleted
+                  ) {
+                    await queueProgressUpdate(async () => {
+                      await setProgressDecisionStatus("complete");
+                    });
+                  }
+                },
                 onReasoningStream: statusReactionsEnabled
                   ? async () => {
                       await statusReactions.setThinking();
+                      if (progressPlanStreamingEnabled) {
+                        await queueProgressUpdate(async () => {
+                          await startProgressDecision();
+                        });
+                      }
                     }
-                  : undefined,
+                  : progressPlanStreamingEnabled
+                    ? async () => {
+                        await queueProgressUpdate(async () => {
+                          await startProgressDecision();
+                        });
+                      }
+                    : undefined,
                 onToolStart: async (payload) => {
                   if (statusReactionsEnabled) {
                     await statusReactions.setTool(payload.name);
+                  }
+                  if (progressPlanStreamingEnabled) {
+                    return;
                   }
                   await pushPreviewToolProgress(
                     buildChannelProgressDraftLineForEntry(
@@ -1180,6 +1760,81 @@ export async function dispatchPreparedSlackMessage(prepared: PreparedSlackMessag
                   );
                 },
                 onItemEvent: async (payload) => {
+                  if (progressPlanStreamingEnabled) {
+                    await queueProgressUpdate(async () => {
+                      if (payload.kind !== "tool" || !payload.itemId || !payload.title) {
+                        return;
+                      }
+                      if (!progressToolsActivated) {
+                        progressToolsActivated = true;
+                        await setProgressToolsStatus("in_progress");
+                      }
+
+                      let taskId = progressToolTaskIdsByItemId.get(payload.itemId);
+                      if (!taskId) {
+                        taskId =
+                          payload.itemId
+                            .replace(/[^a-z0-9]+/gi, "_")
+                            .replace(/^_+|_+$/g, "")
+                            .toLowerCase() || "tool";
+                        progressToolTaskIdsByItemId.set(payload.itemId, taskId);
+                        progressToolTaskTitles.set(
+                          taskId,
+                          resolveSlackProgressToolTaskTitle({
+                            title: payload.title,
+                            itemId: payload.itemId,
+                            name: payload.name,
+                          }),
+                        );
+                      }
+
+                      const taskTitle =
+                        progressToolTaskTitles.get(taskId) ??
+                        resolveSlackProgressToolTaskTitle({
+                          title: payload.title,
+                          itemId: payload.itemId,
+                          name: payload.name,
+                        });
+
+                      if (
+                        payload.phase === "start" ||
+                        payload.phase === "update" ||
+                        payload.status === "running"
+                      ) {
+                        if (!activeProgressToolTasks.includes(taskId)) {
+                          activeProgressToolTasks.push(taskId);
+                          await completePreviousPhaseAfterNewStart({
+                            nextTaskId: taskId,
+                            nextTitle: taskTitle,
+                          });
+                        } else if (completedProgressToolTaskStatuses.has(taskId)) {
+                          completedProgressToolTaskStatuses.delete(taskId);
+                          await appendProgressTaskUpdates([
+                            createSlackTaskUpdateChunk({
+                              taskId,
+                              title: taskTitle,
+                              status: "in_progress",
+                            }),
+                          ]);
+                        }
+                        return;
+                      }
+
+                      if (
+                        payload.phase === "end" ||
+                        payload.status === "completed" ||
+                        payload.status === "failed"
+                      ) {
+                        const isError = payload.status === "failed";
+                        progressToolTaskIdsByItemId.delete(payload.itemId);
+                        completedProgressToolTaskStatuses.set(
+                          taskId,
+                          isError ? "error" : "complete",
+                        );
+                      }
+                    });
+                    return;
+                  }
                   await pushPreviewToolProgress(
                     buildChannelProgressDraftLineForEntry(account.config, {
                       event: "item",
@@ -1290,6 +1945,76 @@ export async function dispatchPreparedSlackMessage(prepared: PreparedSlackMessag
       } else {
         runtime.error?.(danger(`slack-stream: failed to stop stream: ${formatErrorMessage(err)}`));
       }
+    }
+  }
+
+  await progressUpdateChain;
+  const finalProgressStream = progressStreamSession as SlackChunkStreamSession | null;
+  if (finalProgressStream && !finalProgressStream.stopped) {
+    try {
+      if (dispatchError) {
+        await appendProgressTaskUpdates([
+          createSlackTaskUpdateChunk({
+            taskId: progressSendingStarted
+              ? "sending_reply"
+              : progressDecisionStarted
+                ? "deciding_next_steps"
+                : progressContextStarted
+                  ? "gathering_memory"
+                  : "reading_message",
+            title: progressSendingStarted
+              ? "Sending reply"
+              : progressDecisionStarted
+                ? "Deciding on next steps"
+                : progressContextStarted
+                  ? "Gathering memory"
+                  : "Reading message",
+            status: "error",
+          }),
+        ]);
+        if (progressContextStarted && !progressContextCompleted) {
+          await setProgressContextStatus("error");
+        }
+        if (progressDecisionStarted && !progressDecisionCompleted) {
+          await setProgressDecisionStatus("error");
+        }
+        if (progressSendingStarted && !progressSendingCompleted) {
+          await setProgressSendingStatus("error");
+        }
+        if (progressToolsActivated && activeProgressToolTasks.length > 0) {
+          for (const taskId of activeProgressToolTasks.splice(0)) {
+            await appendProgressTaskUpdates([
+              createSlackTaskUpdateChunk({
+                taskId,
+                title: progressToolTaskTitles.get(taskId) ?? "Use tool",
+                status: "error",
+              }),
+            ]);
+            progressToolTaskTitles.delete(taskId);
+            completedProgressToolTaskStatuses.delete(taskId);
+          }
+          await setProgressToolsStatus("error");
+        }
+      } else {
+        if (!progressToolsActivated) {
+          await setProgressToolsStatus("complete");
+        }
+        if (!progressSendingStarted) {
+          await completePreviousPhaseAfterNewStart({
+            nextTaskId: "sending_reply",
+            nextTitle: "Sending reply",
+          });
+          progressSendingStarted = true;
+        }
+        if (!progressSendingCompleted) {
+          await setProgressSendingStatus("complete");
+        }
+      }
+      if (finalProgressStream && !finalProgressStream.stopped) {
+        await stopSlackChunkStream({ session: finalProgressStream });
+      }
+    } catch (err) {
+      runtime.error?.(danger(`slack progress stream failed to stop: ${String(err)}`));
     }
   }
 
